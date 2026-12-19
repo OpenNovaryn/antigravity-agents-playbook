@@ -1,0 +1,176 @@
+name: Validate Playbook Repository
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate JSON, Frontmatter, Links & Installers
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate all JSON files
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(".")
+          json_files = sorted(
+              p for p in root.rglob("*.json") if ".git" not in p.parts
+          )
+          if not json_files:
+              print("ERROR: No JSON files found to validate.")
+              sys.exit(1)
+
+          for path in json_files:
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  print(f"ERROR: Invalid JSON in {path}: {exc}")
+                  sys.exit(1)
+              print(f"JSON OK: {path}")
+
+          mcp_example = root / "mcp-examples" / "mcp_config.example.json"
+          mcp_data = json.loads(mcp_example.read_text(encoding="utf-8"))
+          if not isinstance(mcp_data.get("mcpServers"), dict) or not mcp_data["mcpServers"]:
+              print(f"ERROR: {mcp_example} must contain a non-empty 'mcpServers' object.")
+              sys.exit(1)
+          print(f"MCP SCHEMA OK: {len(mcp_data['mcpServers'])} server entries validated")
+          PY
+
+      - name: Validate .agents rules and workflows frontmatter
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".")
+          errors = []
+
+          def parse_frontmatter(path: pathlib.Path) -> dict[str, str]:
+              text = path.read_text(encoding="utf-8")
+              if not text.strip():
+                  errors.append(f"{path}: file is empty")
+                  return {}
+              match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, re.DOTALL)
+              if not match:
+                  errors.append(f"{path}: missing valid YAML frontmatter delimited by '---'")
+                  return {}
+              fields = {}
+              for line in match.group(1).splitlines():
+                  if ":" in line and not line.startswith((" ", "\t", "#")):
+                      key, val = line.split(":", 1)
+                      fields[key.strip()] = val.strip()
+              body = text[match.end():].strip()
+              if not body:
+                  errors.append(f"{path}: markdown body after frontmatter is empty")
+              return fields
+
+          rules = sorted((root / ".agents" / "rules").glob("*.md"))
+          if not rules:
+              errors.append(".agents/rules/: no rule markdown files found")
+          for rule in rules:
+              size = rule.stat().st_size
+              if size > 24000:
+                  errors.append(f"{rule}: exceeds Antigravity 24,000-byte limit ({size} bytes)")
+              fm = parse_frontmatter(rule)
+              if fm.get("trigger") not in {"always_on", "model_decision", "glob", "manual"}:
+                  errors.append(f"{rule}: invalid or missing 'trigger' in frontmatter")
+              if not fm.get("description"):
+                  errors.append(f"{rule}: missing 'description' in frontmatter")
+              print(f"RULE OK: {rule} ({size} bytes, trigger={fm.get('trigger')})")
+
+          workflows = sorted((root / ".agents" / "workflows").glob("*.md"))
+          if not workflows:
+              errors.append(".agents/workflows/: no workflow markdown files found")
+          for wf in workflows:
+              fm = parse_frontmatter(wf)
+              if not fm.get("name"):
+                  errors.append(f"{wf}: missing 'name' in frontmatter")
+              if not fm.get("description"):
+                  errors.append(f"{wf}: missing 'description' in frontmatter")
+              print(f"WORKFLOW OK: {wf} (name={fm.get('name')})")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}")
+              sys.exit(1)
+          PY
+
+      - name: Validate internal relative Markdown links
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".").resolve()
+          targets = [
+              root / "README.md",
+              root / "CONTRIBUTING.md",
+              root / "mcp-examples" / "README.md",
+              *sorted((root / "docs").glob("README.*.md")),
+          ]
+
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          broken = []
+          checked = 0
+
+          for md_file in targets:
+              if not md_file.is_file():
+                  broken.append(f"Missing expected documentation file: {md_file}")
+                  continue
+              text = md_file.read_text(encoding="utf-8")
+              for match in link_re.finditer(text):
+                  raw_target = match.group(1).strip()
+                  if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path_part = raw_target.split("#", 1)[0]
+                  if not path_part:
+                      continue
+                  checked += 1
+                  resolved = (md_file.parent / path_part).resolve()
+                  if not resolved.exists():
+                      broken.append(f"{md_file.relative_to(root)}: broken link -> {raw_target}")
+
+          if broken:
+              for item in broken:
+                  print(f"ERROR: {item}")
+              sys.exit(1)
+          print(f"LINKS OK: {checked} relative Markdown links verified across {len(targets)} files")
+          PY
+
+      - name: Check Bash installer syntax and smoke-test install.sh
+        run: |
+          if grep -q $'\r' scripts/install.sh; then
+            echo "ERROR: scripts/install.sh contains CRLF line endings; convert to LF."
+            exit 1
+          fi
+          bash -n scripts/install.sh
+          TMP_TARGET="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TARGET"' EXIT
+          bash scripts/install.sh --list
+          bash scripts/install.sh --all --target "$TMP_TARGET"
+          # Second run without --force should skip existing files cleanly
+          bash scripts/install.sh --all --target "$TMP_TARGET"
+          # Third run with --force should overwrite cleanly
+          bash scripts/install.sh --all --target "$TMP_TARGET" --force
+          test -f "$TMP_TARGET/.agents/rules/06-database-and-migration-safety.md"
+          test -f "$TMP_TARGET/.agents/workflows/pr-security-review.md"
+          echo "INSTALLER SMOKE TEST OK"
